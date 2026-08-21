@@ -1,100 +1,32 @@
 const CycleDB = require('../models/CycleDB');
 const UserDB = require('../models/UserDB');
 const PythonBridge = require('../Services/PythonBridge');
+const {
+  buildCycleSchedule,
+  getDayDifference,
+  toValidDate,
+  startOfDay,
+} = require('../utils/cycleSchedule');
 
-// Helper to add/subtract days to a date
-const addDays = (date, days) => {
-  const result = new Date(date);
-  result.setDate(result.getDate() + days);
-  return result;
+const MAX_CYCLE_LEN = 60;
+const MAX_HISTORY = 30;
+const MAX_SYMPTOMS = 50;
+
+const isFiniteNum = (v) => v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v));
+
+const clamp = (v, fallback, min, max) => {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
 };
 
-// Helper to calculate difference in calendar days
-const getDayDifference = (dateA, dateB) => {
-  const d1 = new Date(dateA);
-  const d2 = new Date(dateB);
-  d1.setHours(0, 0, 0, 0);
-  d2.setHours(0, 0, 0, 0);
-  const diffTime = d2.getTime() - d1.getTime();
-  return Math.floor(diffTime / (1000 * 60 * 60 * 24));
+const normalizeHistory = (arr, fallbackValue) => {
+  const nums = Array.isArray(arr) ? arr.filter(isFiniteNum).map(Number) : [];
+  return (nums.length > 0 ? nums : [fallbackValue]).slice(0, MAX_HISTORY);
 };
 
-/**
- * Calculates phase date windows and calendar details for a cycle
- */
-const buildCycleSchedule = (startDateInput, periodDuration, predictedCycleLength, prediction = {}) => {
-  const startDate = new Date(startDateInput);
-  startDate.setHours(0, 0, 0, 0);
-
-  const duration = Number(periodDuration) || 5;
-  const cycleLen = Number(predictedCycleLength) || 28;
-
-  const ovulationDay = prediction.ovulation_day || Math.max(1, cycleLen - 14);
-  const fertileStartDay = prediction.fertile_window_start_day || Math.max(1, ovulationDay - 5);
-  const fertileEndDay = prediction.fertile_window_end_day || Math.min(cycleLen, ovulationDay + 1);
-
-  const menstrualPhase = {
-    startDate: new Date(startDate),
-    endDate: addDays(startDate, Math.max(0, duration - 1)),
-  };
-
-  const follicularPhase = {
-    startDate: addDays(startDate, duration),
-    endDate: addDays(startDate, Math.max(duration, ovulationDay - 2)),
-  };
-
-  const ovulationDate = addDays(startDate, ovulationDay - 1);
-
-  const fertileWindow = {
-    startDate: addDays(startDate, fertileStartDay - 1),
-    endDate: addDays(startDate, fertileEndDay - 1),
-  };
-
-  const lutealPhase = {
-    startDate: addDays(startDate, ovulationDay),
-    endDate: addDays(startDate, cycleLen - 1),
-  };
-
-  const nextPeriodStartDate = addDays(startDate, cycleLen);
-
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-
-  const currentCycleDay = Math.max(1, getDayDifference(startDate, today) + 1);
-  const daysRemainingInCycle = Math.max(0, cycleLen - currentCycleDay);
-  const nextPeriodIn = Math.max(0, getDayDifference(today, nextPeriodStartDate));
-
-  let currentPhase = 'Unknown';
-  if (today < startDate) {
-    currentPhase = 'Upcoming';
-  } else if (today <= menstrualPhase.endDate) {
-    currentPhase = 'Menstrual';
-  } else if (today.getTime() === ovulationDate.getTime()) {
-    currentPhase = 'Ovulation';
-  } else if (today >= fertileWindow.startDate && today <= fertileWindow.endDate) {
-    currentPhase = 'Follicular (Fertile Window)';
-  } else if (today <= follicularPhase.endDate) {
-    currentPhase = 'Follicular';
-  } else if (today <= lutealPhase.endDate) {
-    currentPhase = 'Luteal';
-  } else {
-    currentPhase = 'Late / Next Cycle Pending';
-  }
-
-  return {
-    menstrualPhase,
-    follicularPhase,
-    ovulationDate,
-    fertileWindow,
-    lutealPhase,
-    nextPeriodStartDate,
-    currentCycleDay,
-    daysRemainingInCycle,
-    nextPeriodIn,
-    currentPhase,
-    predictedCycleLength: cycleLen,
-  };
-};
+const cleanSymptoms = (s) => (Array.isArray(s) ? s.slice(0, MAX_SYMPTOMS) : []);
+const cleanNotes = (s) => (typeof s === 'string' ? s : '');
 
 /**
  * Onboard Unique User & Project Cycle from Any Date
@@ -102,32 +34,25 @@ const buildCycleSchedule = (startDateInput, periodDuration, predictedCycleLength
  */
 const onboardUser = async (req, res) => {
   try {
-    const {
-      userId,
-      name = 'Anonymous User',
-      email,
-      currentCycleDate,
-      currentCycleDay,
-      lastPeriodStartDate,
-      averageMenstrualCycleLength = 28,
-      averagePeriodDuration = 5,
-      cycleLengthHistory = [],
-      periodDurationHistory = [],
-      previousCycles = [],
-      symptoms = [],
-      notes = '',
-    } = req.body;
-
+    const userId = typeof req.body.userId === 'string' ? req.body.userId.trim() : req.body.userId;
     if (!userId) {
-      return res.status(400).json({
-        success: false,
-        message: 'userId is required for onboarding.',
-      });
+      return res.status(400).json({ success: false, message: 'userId is required for onboarding.' });
     }
+
+    const name = typeof req.body.name === 'string' && req.body.name.trim() ? req.body.name.trim() : 'Anonymous User';
+    const email = typeof req.body.email === 'string' && req.body.email.trim() ? req.body.email.trim().toLowerCase() : null;
+    const avgCycleLen = clamp(req.body.averageMenstrualCycleLength, 28, 20, 50);
+    const avgDuration = clamp(req.body.averagePeriodDuration, 5, 1, 20);
+    const symptoms = cleanSymptoms(req.body.symptoms);
+    const notes = cleanNotes(req.body.notes);
+
+    const anchorStartDate = toValidDate(req.body.lastPeriodStartDate);
+    const currentCycleDate = toValidDate(req.body.currentCycleDate);
+    const currentCycleDay = clamp(req.body.currentCycleDay, 1, 1, MAX_CYCLE_LEN);
 
     // Check unique email constraint across different userIds
     if (email) {
-      const existingEmailUser = await UserDB.findOne({ email: email.toLowerCase(), userId: { $ne: userId } });
+      const existingEmailUser = await UserDB.findOne({ email, userId: { $ne: userId } });
       if (existingEmailUser) {
         return res.status(409).json({
           success: false,
@@ -136,50 +61,41 @@ const onboardUser = async (req, res) => {
       }
     }
 
-    const avgCycleLen = Number(averageMenstrualCycleLength) || 28;
-    const avgDuration = Number(averagePeriodDuration) || 5;
-
-    // 1. Determine anchor start date (accepts any custom date)
-    let anchorStartDate;
-    if (lastPeriodStartDate) {
-      anchorStartDate = new Date(lastPeriodStartDate);
-    } else if (currentCycleDate && currentCycleDay) {
-      const cDay = Math.max(1, Number(currentCycleDay) || 1);
-      const refDate = new Date(currentCycleDate);
-      refDate.setHours(0, 0, 0, 0);
-      anchorStartDate = addDays(refDate, -(cDay - 1));
+    // Determine anchor start date (accepts any custom date)
+    let anchorDate;
+    if (anchorStartDate) {
+      anchorDate = anchorStartDate;
+    } else if (currentCycleDate && Number.isFinite(currentCycleDay)) {
+      anchorDate = new Date(currentCycleDate);
+      anchorDate.setDate(anchorDate.getDate() - (currentCycleDay - 1));
     } else if (currentCycleDate) {
-      anchorStartDate = new Date(currentCycleDate);
+      anchorDate = currentCycleDate;
     } else {
-      anchorStartDate = new Date();
+      anchorDate = startOfDay(new Date());
     }
-    anchorStartDate.setHours(0, 0, 0, 0);
+    anchorDate = startOfDay(anchorDate);
 
-    // 2. Aggregate sequence history for ML prediction
-    let combinedCycleHistory = [...cycleLengthHistory];
-    let combinedDurationHistory = [...periodDurationHistory];
+    // Aggregate sequence history for ML prediction
+    const previousCycles = Array.isArray(req.body.previousCycles) ? req.body.previousCycles : [];
+    const prevLengths = previousCycles.map((c) => Number(c && c.cycleLength)).filter(Number.isFinite);
+    const prevDurations = previousCycles.map((c) => Number(c && c.periodDuration)).filter(Number.isFinite);
 
-    if (previousCycles.length > 0) {
-      previousCycles.forEach((c) => {
-        if (c.cycleLength) combinedCycleHistory.push(Number(c.cycleLength));
-        if (c.periodDuration) combinedDurationHistory.push(Number(c.periodDuration));
-      });
-    }
+    const combinedCycleHistory = normalizeHistory(
+      [...prevLengths, ...(Array.isArray(req.body.cycleLengthHistory) ? req.body.cycleLengthHistory : [])],
+      avgCycleLen
+    );
+    const combinedDurationHistory = normalizeHistory(
+      [...prevDurations, ...(Array.isArray(req.body.periodDurationHistory) ? req.body.periodDurationHistory : [])],
+      avgDuration
+    );
 
-    if (combinedCycleHistory.length === 0) combinedCycleHistory = [avgCycleLen];
-    if (combinedDurationHistory.length === 0) combinedDurationHistory = [avgDuration];
-
-    // Clear previous cycle records for this unique user to maintain clean state
-    await CycleDB.deleteMany({ userId });
-
-    // 3. Trigger ML Model for cycle length prediction
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const dayDiffFromAnchor = Math.max(1, getDayDifference(anchorStartDate, today) + 1);
+    // Trigger ML model for cycle length prediction
+    const today = startOfDay(new Date());
+    const dayDiffFromAnchor = Math.max(1, getDayDifference(anchorDate, today) + 1);
 
     const prediction = await PythonBridge.predictCycle({
       userId,
-      lastPeriodStartDate: anchorStartDate,
+      lastPeriodStartDate: anchorDate,
       averageMenstrualCycleLength: avgCycleLen,
       averagePeriodDuration: avgDuration,
       currentCycleDay: dayDiffFromAnchor,
@@ -188,29 +104,28 @@ const onboardUser = async (req, res) => {
       symptoms,
     });
 
-    const predictedCycleLength = prediction.predicted_cycle_length || avgCycleLen;
+    const predictedCycleLength = clamp(prediction.predicted_cycle_length, avgCycleLen, 20, 50);
 
-    // 4. Advance from historical anchor date forward through cycles up to today
-    const allCyclesToSave = [];
-    let cycleCursor = new Date(anchorStartDate);
+    // Advance from historical anchor date forward through cycles up to today
+    let plan = [];
+    let cycleCursor = new Date(anchorDate);
     let cycleCounter = 1;
-    let activeCycle = null;
+    let activeIndex = -1;
 
     while (cycleCursor <= today) {
       const schedule = buildCycleSchedule(cycleCursor, avgDuration, predictedCycleLength, prediction);
       const isCurrentActive = today >= cycleCursor && today < schedule.nextPeriodStartDate;
       const isPastCompleted = today >= schedule.nextPeriodStartDate;
+      const status = isCurrentActive ? 'active' : isPastCompleted ? 'completed' : 'predicted';
+      const currentPhase = isCurrentActive ? schedule.currentPhase : isPastCompleted ? 'Completed' : 'Upcoming';
 
-      const status = isCurrentActive ? 'active' : (isPastCompleted ? 'completed' : 'predicted');
-      const currentPhase = isCurrentActive ? schedule.currentPhase : (isPastCompleted ? 'Completed' : 'Upcoming');
-
-      const cycleDoc = new CycleDB({
+      plan.push({
         userId,
         cycleNumber: cycleCounter,
         lastPeriodStartDate: cycleCursor,
         averagePeriodDuration: avgDuration,
         averageMenstrualCycleLength: avgCycleLen,
-        predictedCycleLength: predictedCycleLength,
+        predictedCycleLength,
         menstrualPhase: schedule.menstrualPhase,
         follicularPhase: schedule.follicularPhase,
         ovulationDate: schedule.ovulationDate,
@@ -226,39 +141,29 @@ const onboardUser = async (req, res) => {
         notes: isCurrentActive ? 'Current Active Cycle' : `Historical Cycle #${cycleCounter}`,
       });
 
-      const savedCycle = await cycleDoc.save();
-      allCyclesToSave.push(savedCycle);
-
-      if (isCurrentActive) {
-        activeCycle = savedCycle;
-      }
+      if (isCurrentActive) activeIndex = plan.length - 1;
 
       cycleCursor = schedule.nextPeriodStartDate;
       cycleCounter++;
 
-      if (cycleCounter > 60) break;
+      if (cycleCounter > MAX_CYCLE_LEN) break;
     }
 
-    if (!activeCycle && allCyclesToSave.length > 0) {
-      activeCycle = allCyclesToSave[allCyclesToSave.length - 1];
-    }
-
-    // 5. Save 3 Future Predicted Cycles in DB
-    const savedPredictedCycles = [];
+    // Save 3 Future Predicted Cycles
     for (let i = 1; i <= 3; i++) {
       const fSchedule = buildCycleSchedule(cycleCursor, avgDuration, predictedCycleLength, {
         ovulation_day: predictedCycleLength - 14,
         fertile_window_start_day: predictedCycleLength - 14 - 5,
-        fertile_window_end_day: predictedCycleLength - 14 + 1,
+        fertile_window_end_day: predictedCycleLength - 14,
       });
 
-      const futureDoc = new CycleDB({
+      plan.push({
         userId,
         cycleNumber: cycleCounter,
         lastPeriodStartDate: cycleCursor,
         averagePeriodDuration: avgDuration,
         averageMenstrualCycleLength: predictedCycleLength,
-        predictedCycleLength: predictedCycleLength,
+        predictedCycleLength,
         menstrualPhase: fSchedule.menstrualPhase,
         follicularPhase: fSchedule.follicularPhase,
         ovulationDate: fSchedule.ovulationDate,
@@ -272,30 +177,62 @@ const onboardUser = async (req, res) => {
         notes: `Predicted Future Cycle #${i}`,
       });
 
-      const savedFuture = await futureDoc.save();
-      savedPredictedCycles.push(savedFuture);
-
       cycleCursor = fSchedule.nextPeriodStartDate;
       cycleCounter++;
     }
 
-    // 6. Ensure Unique User in UserDB (Upsert ensures one single unique user document)
-    const userProfile = await UserDB.findOneAndUpdate(
-      { userId },
-      {
+    // Reconcile instead of wiping: upsert every planned cycle, and delete only
+    // the rows that are no longer part of the plan AND are re-generated state
+    // (predicted/active). Completed historical rows are never deleted.
+    const planDates = plan.map((p) => p.lastPeriodStartDate);
+    await Promise.all([
+      CycleDB.bulkWrite(
+        plan.map((doc) => ({
+          updateOne: {
+            filter: { userId, lastPeriodStartDate: doc.lastPeriodStartDate },
+            update: { $set: doc },
+            upsert: true,
+          },
+        }))
+      ),
+      CycleDB.deleteMany({
         userId,
+        status: { $in: ['predicted', 'active'] },
+        lastPeriodStartDate: { $nin: planDates },
+      }),
+    ]);
+
+    const savedCycles = await CycleDB.find({ userId }).sort({ lastPeriodStartDate: 1 });
+
+    const resolvedActiveIndex =
+      activeIndex >= 0
+        ? activeIndex
+        : savedCycles.length
+          ? savedCycles.length - 1
+          : -1;
+    const activeCycle = resolvedActiveIndex >= 0 ? savedCycles[resolvedActiveIndex] : null;
+
+    // Ensure Unique User in UserDB (upsert ensures one single unique user document)
+    const userUpdate = {
+      $set: {
         name,
-        email: email ? email.toLowerCase() : undefined,
         averageMenstrualCycleLength: avgCycleLen,
         averagePeriodDuration: avgDuration,
-        lastPeriodStartDate: anchorStartDate,
+        lastPeriodStartDate: anchorDate,
         activeCycleId: activeCycle ? activeCycle._id : null,
       },
-      { upsert: true, new: true, setDefaultsOnInsert: true }
-    );
+    };
+    if (email) userUpdate.$set.email = email;
+    else userUpdate.$unset = { email: '' };
 
-    // 7. Calculate today's exact state
-    const activeStart = activeCycle ? activeCycle.lastPeriodStartDate : anchorStartDate;
+    const userProfile = await UserDB.findOneAndUpdate({ userId }, userUpdate, {
+      upsert: true,
+      new: true,
+      setDefaultsOnInsert: true,
+    });
+
+    // Calculate today's exact state
+    const activeStart = activeCycle ? activeCycle.lastPeriodStartDate : anchorDate;
     const todayCycleDay = Math.max(1, getDayDifference(activeStart, today) + 1);
 
     return res.status(201).json({
@@ -319,14 +256,14 @@ const onboardUser = async (req, res) => {
         activeCycleStartDate: activeStart,
       },
       databaseSavedCycles: {
-        totalCyclesSaved: allCyclesToSave.length + savedPredictedCycles.length,
-        completedHistoryCount: allCyclesToSave.filter((c) => c.status === 'completed').length,
-        activeCycle: activeCycle,
-        predictedFutureCycles: savedPredictedCycles,
+        totalCyclesSaved: savedCycles.length,
+        completedHistoryCount: savedCycles.filter((c) => c.status === 'completed').length,
+        activeCycle,
+        predictedFutureCycles: savedCycles.filter((c) => c.status === 'predicted'),
       },
       predictionMeta: {
         modelUsed: prediction.model_used,
-        predictedCycleLength: predictedCycleLength,
+        predictedCycleLength,
         confidence: prediction.confidence_score,
         anomalyDetected: prediction.anomaly_detected,
         source: prediction.source,
@@ -334,11 +271,10 @@ const onboardUser = async (req, res) => {
     });
   } catch (error) {
     console.error('[CycleController.onboardUser Error]:', error);
-    return res.status(500).json({
-      success: false,
-      message: 'Failed to onboard user.',
-      error: error.message,
-    });
+    if (error && error.code === 11000) {
+      return res.status(409).json({ success: false, message: 'Duplicate email or user identifier.' });
+    }
+    return res.status(500).json({ success: false, message: 'Failed to onboard user.' });
   }
 };
 
@@ -355,20 +291,25 @@ const getUserProfile = async (req, res) => {
     }
     return res.status(200).json({ success: true, data: user });
   } catch (error) {
-    return res.status(500).json({ success: false, error: error.message });
+    console.error('[CycleController.getUserProfile Error]:', error);
+    return res.status(500).json({ success: false, message: 'Failed to retrieve user profile.' });
   }
 };
 
 /**
  * Get All Unique Users
  * GET /api/cycles/users
+ * Returns only a safe, non-sensitive projection of user documents.
  */
 const getAllUsers = async (req, res) => {
   try {
-    const users = await UserDB.find().sort({ createdAt: -1 });
+    const users = await UserDB.find()
+      .sort({ createdAt: -1 })
+      .select('userId name createdAt averageMenstrualCycleLength averagePeriodDuration');
     return res.status(200).json({ success: true, count: users.length, data: users });
   } catch (error) {
-    return res.status(500).json({ success: false, error: error.message });
+    console.error('[CycleController.getAllUsers Error]:', error);
+    return res.status(500).json({ success: false, message: 'Failed to retrieve users.' });
   }
 };
 
@@ -378,71 +319,64 @@ const getAllUsers = async (req, res) => {
  */
 const logCycle = async (req, res) => {
   try {
-    const {
-      userId,
-      lastPeriodStartDate,
-      averagePeriodDuration = 5,
-      averageMenstrualCycleLength = 28,
-      symptoms = [],
-      notes = '',
-    } = req.body;
-
-    if (!userId || !lastPeriodStartDate) {
-      return res.status(400).json({
-        success: false,
-        message: 'userId and lastPeriodStartDate are required fields.',
-      });
+    const userId = typeof req.body.userId === 'string' ? req.body.userId.trim() : req.body.userId;
+    if (!userId) {
+      return res.status(400).json({ success: false, message: 'userId is required.' });
     }
 
-    const startDate = new Date(lastPeriodStartDate);
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    const startDate = toValidDate(req.body.lastPeriodStartDate);
+    if (!startDate) {
+      return res.status(400).json({ success: false, message: 'lastPeriodStartDate must be a valid date.' });
+    }
+
+    const today = startOfDay(new Date());
+    if (startDate > today) {
+      return res.status(400).json({ success: false, message: 'lastPeriodStartDate cannot be in the future.' });
+    }
+
+    const avgDuration = clamp(req.body.averagePeriodDuration, 5, 1, 20);
+    const avgCycleLen = clamp(req.body.averageMenstrualCycleLength, 28, 20, 50);
+    const symptoms = cleanSymptoms(req.body.symptoms);
+    const notes = cleanNotes(req.body.notes);
     const currentCycleDay = Math.max(1, getDayDifference(startDate, today) + 1);
 
     const pastCycles = await CycleDB.find({ userId, status: { $in: ['completed', 'active'] } })
       .sort({ lastPeriodStartDate: -1 })
-      .limit(6)
+      .limit(MAX_HISTORY)
       .lean();
 
-    const cycleLengthHistory = pastCycles.length
-      ? pastCycles.map((c) => c.predictedCycleLength || c.averageMenstrualCycleLength || 28)
-      : [Number(averageMenstrualCycleLength)];
+    const cycleLengthHistory =
+      pastCycles.length > 0
+        ? pastCycles.map((c) => c.predictedCycleLength || c.averageMenstrualCycleLength || 28)
+        : [avgCycleLen];
 
-    const periodDurationHistory = pastCycles.length
-      ? pastCycles.map((c) => c.averagePeriodDuration || 5)
-      : [Number(averagePeriodDuration)];
+    const periodDurationHistory =
+      pastCycles.length > 0 ? pastCycles.map((c) => c.averagePeriodDuration || 5) : [avgDuration];
 
     const prediction = await PythonBridge.predictCycle({
       userId,
       lastPeriodStartDate: startDate,
-      averageMenstrualCycleLength,
-      averagePeriodDuration,
+      averageMenstrualCycleLength: avgCycleLen,
+      averagePeriodDuration: avgDuration,
       currentCycleDay,
       cycleLengthHistory,
       periodDurationHistory,
       symptoms,
     });
 
-    const predictedCycleLength = prediction.predicted_cycle_length || averageMenstrualCycleLength;
+    const predictedCycleLength = clamp(prediction.predicted_cycle_length, avgCycleLen, 20, 50);
+    const schedule = buildCycleSchedule(startDate, avgDuration, predictedCycleLength, prediction);
 
-    const schedule = buildCycleSchedule(
-      startDate,
-      averagePeriodDuration,
-      predictedCycleLength,
-      prediction
-    );
-
-    await CycleDB.updateMany(
-      { userId, status: 'active' },
-      { $set: { status: 'completed' } }
-    );
+    // cycleNumber = max existing + 1 (avoids collisions beyond the first 5)
+    const maxCycleNum =
+      pastCycles.length > 0 ? Math.max(...pastCycles.map((c) => c.cycleNumber || 0)) : 0;
 
     const cycleRecord = new CycleDB({
       userId,
-      cycleNumber: pastCycles.length + 1,
+      cycleNumber: maxCycleNum + 1,
       lastPeriodStartDate: startDate,
-      averagePeriodDuration,
-      averageMenstrualCycleLength,
+      averagePeriodDuration: avgDuration,
+      averageMenstrualCycleLength: avgCycleLen,
       predictedCycleLength,
       menstrualPhase: schedule.menstrualPhase,
       follicularPhase: schedule.follicularPhase,
@@ -461,6 +395,29 @@ const logCycle = async (req, res) => {
 
     const savedCycle = await cycleRecord.save();
 
+    // Reconcile state: flip any other 'active' row to completed, then drop stale
+    // predicted rows whose nextPeriodStartDate is at/before the new start date.
+    const saveStartDate = startDate;
+    await Promise.all([
+      CycleDB.updateMany(
+        { userId, status: 'active', _id: { $ne: savedCycle._id } },
+        { $set: { status: 'completed' } }
+      ),
+      CycleDB.deleteMany({ userId, status: 'predicted', nextPeriodStartDate: { $lte: saveStartDate } }),
+      UserDB.updateOne(
+        { userId },
+        {
+          $set: {
+            lastPeriodStartDate: saveStartDate,
+            averageMenstrualCycleLength: avgCycleLen,
+            averagePeriodDuration: avgDuration,
+            activeCycleId: savedCycle._id,
+          },
+        },
+        { upsert: true, setDefaultsOnInsert: true }
+      ),
+    ]);
+
     return res.status(201).json({
       success: true,
       message: 'Cycle logged successfully',
@@ -472,11 +429,7 @@ const logCycle = async (req, res) => {
     });
   } catch (error) {
     console.error('[CycleController.logCycle Error]:', error);
-    return res.status(500).json({
-      success: false,
-      message: 'Failed to log cycle record.',
-      error: error.message,
-    });
+    return res.status(500).json({ success: false, message: 'Failed to log cycle record.' });
   }
 };
 
@@ -487,9 +440,9 @@ const logCycle = async (req, res) => {
 const getCurrentCycle = async (req, res) => {
   try {
     const { userId } = req.params;
-
-    const currentCycle = await CycleDB.findOne({ userId, status: 'active' })
-      .sort({ lastPeriodStartDate: -1 });
+    const currentCycle = await CycleDB.findOne({ userId, status: 'active' }).sort({
+      lastPeriodStartDate: -1,
+    });
 
     if (!currentCycle) {
       return res.status(404).json({
@@ -498,17 +451,10 @@ const getCurrentCycle = async (req, res) => {
       });
     }
 
-    return res.status(200).json({
-      success: true,
-      data: currentCycle,
-    });
+    return res.status(200).json({ success: true, data: currentCycle });
   } catch (error) {
     console.error('[CycleController.getCurrentCycle Error]:', error);
-    return res.status(500).json({
-      success: false,
-      message: 'Failed to retrieve current cycle.',
-      error: error.message,
-    });
+    return res.status(500).json({ success: false, message: 'Failed to retrieve current cycle.' });
   }
 };
 
@@ -519,27 +465,27 @@ const getCurrentCycle = async (req, res) => {
 const getCycleHistory = async (req, res) => {
   try {
     const { userId } = req.params;
-    const { limit = 20, status } = req.query;
+    const { status } = req.query;
+
+    if (req.query.limit !== undefined && req.query.limit !== '') {
+      const rawLimit = Number(req.query.limit);
+      if (!Number.isInteger(rawLimit) || rawLimit < 1) {
+        return res.status(400).json({ success: false, message: 'limit must be a positive integer.' });
+      }
+      var limit = Math.min(rawLimit, 100);
+    } else {
+      var limit = 20;
+    }
 
     const query = { userId };
     if (status) query.status = status;
 
-    const history = await CycleDB.find(query)
-      .sort({ lastPeriodStartDate: -1 })
-      .limit(Number(limit));
+    const history = await CycleDB.find(query).sort({ lastPeriodStartDate: -1 }).limit(limit);
 
-    return res.status(200).json({
-      success: true,
-      count: history.length,
-      data: history,
-    });
+    return res.status(200).json({ success: true, count: history.length, data: history });
   } catch (error) {
     console.error('[CycleController.getCycleHistory Error]:', error);
-    return res.status(500).json({
-      success: false,
-      message: 'Failed to retrieve cycle records.',
-      error: error.message,
-    });
+    return res.status(500).json({ success: false, message: 'Failed to retrieve cycle records.' });
   }
 };
 
@@ -550,15 +496,10 @@ const getCycleHistory = async (req, res) => {
 const getCycleCalendar = async (req, res) => {
   try {
     const { userId } = req.params;
-
-    const allCycles = await CycleDB.find({ userId })
-      .sort({ lastPeriodStartDate: 1 });
+    const allCycles = await CycleDB.find({ userId }).sort({ lastPeriodStartDate: 1 });
 
     if (!allCycles || allCycles.length === 0) {
-      return res.status(404).json({
-        success: false,
-        message: 'No cycle records found for user.',
-      });
+      return res.status(404).json({ success: false, message: 'No cycle records found for user.' });
     }
 
     return res.status(200).json({
@@ -569,11 +510,7 @@ const getCycleCalendar = async (req, res) => {
     });
   } catch (error) {
     console.error('[CycleController.getCycleCalendar Error]:', error);
-    return res.status(500).json({
-      success: false,
-      message: 'Failed to generate calendar schedule.',
-      error: error.message,
-    });
+    return res.status(500).json({ success: false, message: 'Failed to generate calendar schedule.' });
   }
 };
 
@@ -583,17 +520,12 @@ const getCycleCalendar = async (req, res) => {
  */
 const directPredict = async (req, res) => {
   try {
+    // PythonBridge validates/normalizes the date, history, and symptom arrays.
     const prediction = await PythonBridge.predictCycle(req.body);
-    return res.status(200).json({
-      success: true,
-      prediction,
-    });
+    return res.status(200).json({ success: true, prediction });
   } catch (error) {
-    return res.status(500).json({
-      success: false,
-      message: 'Direct prediction failed.',
-      error: error.message,
-    });
+    console.error('[CycleController.directPredict Error]:', error);
+    return res.status(500).json({ success: false, message: 'Direct prediction failed.' });
   }
 };
 
@@ -610,7 +542,8 @@ const deleteCycle = async (req, res) => {
     }
     return res.status(200).json({ success: true, message: 'Cycle record deleted successfully' });
   } catch (error) {
-    return res.status(500).json({ success: false, error: error.message });
+    console.error('[CycleController.deleteCycle Error]:', error);
+    return res.status(500).json({ success: false, message: 'Failed to delete cycle record.' });
   }
 };
 

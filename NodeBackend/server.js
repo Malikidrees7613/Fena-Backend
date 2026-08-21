@@ -18,10 +18,12 @@ app.use(cors());
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-// Request logging in development
+// Request logging in development.
+// Path is logged without userId path segments to avoid writing PII to stdout.
 if (process.env.NODE_ENV !== 'production') {
   app.use((req, res, next) => {
-    console.log(`[HTTP ${req.method}] ${req.url}`);
+    const safePath = req.path ? req.path.split('/').filter(Boolean).slice(0, 2).join('/') : req.path || req.url;
+    console.log(`[HTTP ${req.method}] /${safePath}`);
     next();
   });
 }
@@ -62,7 +64,7 @@ app.use((err, req, res, next) => {
   console.error('[Unhandled Error]:', err.stack);
   res.status(err.status || 500).json({
     success: false,
-    message: err.message || 'Internal Server Error',
+    message: 'Internal Server Error',
   });
 });
 

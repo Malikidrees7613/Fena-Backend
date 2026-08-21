@@ -30,9 +30,7 @@ def load_all_models():
     """Safely loads all pre-trained machine learning models from the Models directory."""
     models_to_load = {
         "cycle_length_gbr": "cycle_length_gbr.joblib",
-        "cycle_phase_classifier": "cycle_phase_classifier.joblib",
         "anomaly_isolation_forest": "anomaly_isolation_forest.joblib",
-        "symptom_kmeans": "symptom_kmeans.joblib",
     }
 
     for key, filename in models_to_load.items():
@@ -48,18 +46,6 @@ def load_all_models():
             logger.warning(f"⚠️ Model file not found at: {path}")
             ml_models[key] = None
 
-    # Load PyTorch LSTM model if present
-    lstm_path = os.path.join(MODELS_DIR, "cycle_lstm.pt")
-    if os.path.exists(lstm_path):
-        try:
-            import torch
-            ml_models["cycle_lstm"] = torch.load(lstm_path, map_location=torch.device("cpu"), weights_only=False)
-            logger.info(" Successfully loaded PyTorch model: cycle_lstm.pt")
-        except Exception as e:
-            logger.warning(f"⚠️ Could not load cycle_lstm.pt: {e}")
-            ml_models["cycle_lstm"] = None
-    else:
-        ml_models["cycle_lstm"] = None
 
 
 @asynccontextmanager
@@ -93,13 +79,17 @@ class CyclePredictionRequest(BaseModel):
     user_id: str = Field(default="anonymous", description="Unique User Identifier")
     last_period_start_date: str = Field(description="ISO Date string of last period start")
     cycle_length_history: List[float] = Field(
-        default=[28.0], description="Historical cycle lengths in days"
+        default=[28.0],
+        max_length=100,
+        description="Historical cycle lengths in days",
     )
     period_duration_history: List[float] = Field(
-        default=[5.0], description="Historical period durations in days"
+        default=[5.0],
+        max_length=100,
+        description="Historical period durations in days",
     )
-    current_cycle_day: int = Field(default=1, ge=1, description="Current day into the active cycle")
-    symptoms: Optional[List[str]] = Field(default=[], description="Reported symptoms")
+    current_cycle_day: int = Field(default=1, ge=1, le=60, description="Current day into the active cycle")
+    symptoms: Optional[List[str]] = Field(default=[], max_length=50, description="Reported symptoms")
     age: Optional[float] = Field(default=28.0, description="User age")
     bmi: Optional[float] = Field(default=22.5, description="User BMI")
     sleep_hours: Optional[float] = Field(default=7.5, description="Daily sleep hours")
@@ -220,6 +210,7 @@ def predict_cycle(req: CyclePredictionRequest):
                     "age": float(req.age or 28.0),
                     "bmi": float(req.bmi or 22.5),
                     "sleep_hours": float(req.sleep_hours or 7.5),
+                    # Intentional constants: Default/baseline values used when client features are missing
                     "caffeine_intake": 1.0,
                     "water_intake_liters": 2.0,
                     "stress_score_baseline": float(req.stress_score or 4.0),
@@ -263,6 +254,7 @@ def predict_cycle(req: CyclePredictionRequest):
                     "stress_score_cycle": stress,
                     "sleep_hours_cycle": float(req.sleep_hours or 7.5),
                     "energy_level": energy,
+                    # Intentional constants: Default/baseline values used when clinical features are missing
                     "concentration_score": 5.0,
                     "work_hours_lost": 2.0 if pain > 6.0 else 0.0,
                     "estrogen_pgml": 120.0,
@@ -291,24 +283,29 @@ def predict_cycle(req: CyclePredictionRequest):
 
         # ---------------------------------------------------------
         # 3. Clinical Ovulation & Fertile Window Calculation
+        # Aligned with the shared classifyDayPhase contract
+        # (NodeBackend/utils/cycleSchedule.js): the fertile window
+        # spans [ov-5, ov], so ovulation day itself is the final
+        # fertile day (not ovulation_day + 1).
         # ---------------------------------------------------------
         ovulation_day = max(1, predicted_length - 14)
         fertile_start = max(1, ovulation_day - 5)
-        fertile_end = min(predicted_length, ovulation_day + 1)
+        fertile_end = ovulation_day
 
         # ---------------------------------------------------------
         # 4. Phase Determination
+        # Ordering matters: the fertile-window branch must precede
+        # the Luteal check, otherwise the last fertile day (which
+        # equals ovulation_day) would be mislabeled Luteal.
         # ---------------------------------------------------------
         if current_day <= round(active_period_duration):
             predicted_phase = "Menstrual"
-        elif current_day == ovulation_day:
-            predicted_phase = "Ovulation"
-        elif current_day > ovulation_day:
-            predicted_phase = "Luteal"
         elif fertile_start <= current_day <= fertile_end:
-            predicted_phase = "Follicular (Fertile Window)"
+            predicted_phase = "Ovulation"
+        elif current_day <= predicted_length:
+            predicted_phase = "Luteal"
         else:
-            predicted_phase = "Follicular"
+            predicted_phase = "Late / Next Cycle Pending"
 
         return CyclePredictionResponse(
             predicted_cycle_length=predicted_length,

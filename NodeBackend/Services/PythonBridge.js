@@ -1,4 +1,5 @@
 const axios = require('axios');
+const { toValidDate, getDayDifference, classifyDayPhase, addDays, startOfDay } = require('../utils/cycleSchedule');
 
 const PYTHON_SERVICE_URL = process.env.PYTHON_SERVICE_URL || 'http://127.0.0.1:8000';
 
@@ -10,8 +11,15 @@ const pythonClient = axios.create({
   },
 });
 
+const MAX_HISTORY = 100;
+const MAX_SYMPTOMS = 50;
+
+const capArray = (arr, max) => (Array.isArray(arr) ? arr.slice(0, max) : []);
+
 /**
- * Fallback heuristic calculation if Python ML microservice is unreachable
+ * Fallback heuristic calculation if Python ML microservice is unreachable.
+ * Mirrors the ML service phase math exactly (via classifyDayPhase) so both
+ * paths agree on every cycle day.
  */
 const getFallbackPrediction = ({
   lastPeriodStartDate,
@@ -19,24 +27,16 @@ const getFallbackPrediction = ({
   periodDuration = 5,
   currentCycleDay = 1,
 }) => {
-  const startDate = new Date(lastPeriodStartDate);
+  const startDate = toValidDate(lastPeriodStartDate);
   const cycleLen = Number(cycleLength) || 28;
   const duration = Number(periodDuration) || 5;
 
   // Ovulation typically occurs 14 days before next period
   const ovulationDay = Math.max(1, cycleLen - 14);
   const fertileStartDay = Math.max(1, ovulationDay - 5);
-  const fertileEndDay = Math.min(cycleLen, ovulationDay + 1);
+  const fertileEndDay = ovulationDay;
 
-  // Determine current phase based on day
-  let predictedPhase = 'Follicular';
-  if (currentCycleDay <= duration) {
-    predictedPhase = 'Menstrual';
-  } else if (currentCycleDay >= fertileStartDay && currentCycleDay <= fertileEndDay) {
-    predictedPhase = currentCycleDay === ovulationDay ? 'Ovulation' : 'Follicular';
-  } else if (currentCycleDay > ovulationDay) {
-    predictedPhase = 'Luteal';
-  }
+  const predictedPhase = classifyDayPhase(currentCycleDay, cycleLen, duration);
 
   return {
     predicted_cycle_length: cycleLen,
@@ -54,16 +54,39 @@ const getFallbackPrediction = ({
  * Sends cycle details to Python FastAPI ML service to predict cycle metrics & phases
  */
 const predictCycle = async (cycleData) => {
-  try {
-    const payload = {
-      user_id: cycleData.userId || 'anonymous',
-      last_period_start_date: new Date(cycleData.lastPeriodStartDate).toISOString().split('T')[0],
-      cycle_length_history: cycleData.cycleLengthHistory || [cycleData.averageMenstrualCycleLength || 28],
-      period_duration_history: cycleData.periodDurationHistory || [cycleData.averagePeriodDuration || 5],
-      current_cycle_day: cycleData.currentCycleDay || 1,
-      symptoms: cycleData.symptoms || [],
-    };
+  const startDate = toValidDate(cycleData.lastPeriodStartDate);
+  const cycleHistory = capArray(cycleData.cycleLengthHistory, MAX_HISTORY);
+  const durationHistory = capArray(cycleData.periodDurationHistory, MAX_HISTORY);
 
+  if (!startDate) {
+    // No usable anchor date: still produce a deterministic projection rather
+    // than prompting an Invalid Date that the ML service could not parse.
+    return getFallbackPrediction({
+      lastPeriodStartDate: new Date().toISOString(),
+      cycleLength: cycleData.averageMenstrualCycleLength || 28,
+      periodDuration: cycleData.averagePeriodDuration || 5,
+      currentCycleDay: cycleData.currentCycleDay || 1,
+    });
+  }
+
+  const today = startOfDay(new Date());
+  const currentCycleDay = cycleData.currentCycleDay || Math.max(1, getDayDifference(startDate, today) + 1);
+
+  const toNumberArray = (arr, fallback) => {
+    const nums = arr.filter((v) => v !== null && v !== undefined && v !== '').map(Number);
+    return nums.length > 0 ? nums : [fallback];
+  };
+
+  const payload = {
+    user_id: cycleData.userId || 'anonymous',
+    last_period_start_date: startDate.toISOString().split('T')[0],
+    cycle_length_history: toNumberArray(cycleHistory, cycleData.averageMenstrualCycleLength || 28),
+    period_duration_history: toNumberArray(durationHistory, cycleData.averagePeriodDuration || 5),
+    current_cycle_day: Math.max(1, Number(currentCycleDay) || 1),
+    symptoms: capArray(cycleData.symptoms, MAX_SYMPTOMS),
+  };
+
+  try {
     const response = await pythonClient.post('/predict-cycle', payload);
     return {
       ...response.data,
@@ -75,10 +98,10 @@ const predictCycle = async (cycleData) => {
     );
 
     return getFallbackPrediction({
-      lastPeriodStartDate: cycleData.lastPeriodStartDate,
+      lastPeriodStartDate: startDate.toISOString(),
       cycleLength: cycleData.averageMenstrualCycleLength || 28,
       periodDuration: cycleData.averagePeriodDuration || 5,
-      currentCycleDay: cycleData.currentCycleDay || 1,
+      currentCycleDay: payload.current_cycle_day,
     });
   }
 };
